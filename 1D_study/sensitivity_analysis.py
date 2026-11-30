@@ -16,7 +16,7 @@ import math
 
 
 def generate_halfspace(rho):
-    cell_widths = np.append(np.logspace(6, 2, 200), 100.0 * np.ones(500))
+    cell_widths = np.append(np.logspace(6, 2, 200), 50.0 * np.ones(1000))
     # cell_widths = 1000.0 * np.ones(5000)
     mesh = TensorMesh([cell_widths], origin="N")
 
@@ -81,6 +81,12 @@ def plot_mesh_quantity(plot_q, sim, label='Quantity', ax=None, depth=10000):
     for node in mesh.nodes_x:
         ax.axhline(node, color='gray', linestyle='--', alpha=0.3, lw=0.25)
 
+    # if label=="J Sensitivities" or label=='J Model 1' or label=='J Model 2' or "Skin Depth Weight":
+    #     y = np.sqrt(15 * 100**5 / (32 * 0.000001256637 * (mesh.nodes_x)**6))
+    #     ax.plot(y, mesh.nodes_x, label='Sensitivity Density', color='r')
+    #     ax.set_xlim((-0.001, 0.04))
+    #     ax.legend()
+
     ax.set_ylabel('Distance/Depth (m)')
     ax.set_xlabel(label)
     ax.set_ylim((-depth, 0))
@@ -108,6 +114,15 @@ def compare_sensitivities(m, sim, title="", subfig=None, depth=10000):
         plt.show()
     else:
         subfig.suptitle(title)
+    
+    return axes
+
+def compare_model_J(m, sim1, sim2, title="", depth=10000):
+    fig, ax = plt.subplots(1, 2, figsize=(15, 10))
+    axes = ax.flatten()
+
+    axes[0] = plot_J(m, sim1, ax=axes[0], depth=depth)
+    axes[1] = plot_J(m, sim2, ax=axes[1], depth=depth)
     
     return axes
 
@@ -141,11 +156,11 @@ def single_method_diff(m1, m2, s1, s2, method, depth=10000, show=True):
         plotJ2 = get_plottingJ(m2, s2, normalized=False)
         diff = plotJ2 - plotJ1
 
-        axes[0] = plot_mesh_quantity(plotJ1, s1, label='J Model 1 (Norm)', ax=axes[0], depth=depth)
-        axes[1] = plot_mesh_quantity(plotJ2, s2, label='J Model 2 (Norm)', ax=axes[1], depth=depth)
-        axes[2] = plot_mesh_quantity(diff, s1, label="J Model 2 - Model 1 (Norm)", ax=axes[2], depth=depth)
+        axes[0] = plot_mesh_quantity(plotJ1, s1, label='J Model 1', ax=axes[0], depth=depth)
+        axes[1] = plot_mesh_quantity(plotJ2, s2, label='J Model 2', ax=axes[1], depth=depth)
+        axes[2] = plot_mesh_quantity(diff, s1, label="J Model 2 - Model 1", ax=axes[2], depth=depth)
 
-    plt.axvline(x=0, color='r', lw=0.1)
+    plt.axvline(x=0, color='r', lw=0.5)
 
     above_magnitude = 0
     below_magnitude = 0
@@ -189,7 +204,7 @@ def single_sim_diff(m, s, depth=10000):
 def get_plottingJ(m, sim, normalized=False):
     J = sim.getJ(m)
 
-    cell_sensitivity = np.sqrt(np.sum(J**2, axis=0))
+    cell_sensitivity = np.sqrt(np.sum(np.abs(J)**2, axis=0))
     if normalized:
         cell_sensitivity = normalize_J(cell_sensitivity)
 
@@ -199,7 +214,8 @@ def get_plottingJ(m, sim, normalized=False):
 def plot_J(m, sim, ax=None, normalized=False, depth=10000):
     cell_sensitivity = get_plottingJ(m, sim, normalized)
     
-    plot_mesh_quantity(cell_sensitivity, sim, label="J Sensitivities", ax=ax, depth=depth)
+    ax = plot_mesh_quantity(cell_sensitivity, sim, label="J Sensitivities", ax=ax, depth=depth)
+    return ax
 
 
 # TODO: NEEDS TO NORMALIZE BY AREA DEPENDANCE
@@ -351,7 +367,7 @@ def resistivity_sweep(upper_rho, lower_rho, Nmodels, method='J', title='rho_swee
 # title_list.append(f"10 Ohmm Halfspace Log Spaced Frequencies")
 
 
-# # compare_models(model_list, sim_list, title_list)
+# # # compare_models(model_list, sim_list, title_list)
 
 # single_method_diff(model_list[0], model_list[2], sim_list[0], sim_list[2], method='skin', depth=3000)
 
@@ -363,10 +379,27 @@ def resistivity_sweep(upper_rho, lower_rho, Nmodels, method='J', title='rho_swee
 rho = 100
 fmax = 100
 fmin = 0.01
-Nfreq = 2000
+Nfreq = 12
 
 
 model, mesh = generate_halfspace(rho)
-freqs = get_skin_depth_samples(rho, fmax, fmin, Nfreq)
-sim = build_sim(mesh, freqs)
-compare_sensitivities(model, sim, title=f"1000 Ohmm Halfspace Skin Depth Spaced Frequencies")
+freqs1 = get_skin_depth_samples(rho, fmax, fmin, Nfreq)
+freqs2 = np.logspace(np.log10(fmin), np.log10(fmax), Nfreq)
+sim1 = build_sim(mesh, freqs1)
+sim2 = build_sim(mesh, freqs2)
+
+# plot_J(model, sim2, depth=15000)
+
+# axes = compare_model_J(model, sim1, sim2, title="100 Ohmm J Plotting")
+# axes[0].set_title("Skin Depth Spaced J")
+# axes[1].set_title("Log Spaced J")
+# plt.show()
+
+# compare_sensitivities(model, sim2, title=f"100 Ohmm Skin Depth Spaced Frequencies", depth=15000)
+
+fig, axes = single_method_diff(model, model, sim1, sim2, method='J', depth=15000, show=False)
+fig.suptitle(f"100 Ohm m Halfspace Model J Comparison")
+axes[0].set_title("Skin Depth Spaced J1")
+axes[1].set_title("Log Spaced J2")
+axes[2].set_title("J2 - J1")
+plt.show()
