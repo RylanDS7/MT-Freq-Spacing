@@ -2,6 +2,10 @@ import numpy as np
 import math
 import pyvista as pv
 from pathlib import Path
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.colors import ListedColormap, Normalize
+from matplotlib.cm import ScalarMappable
 
 
 def get_columns(vtk_file, array_name):
@@ -61,6 +65,22 @@ def skin_depths(z_columns, freq):
         skin_depths[pos] = depth
 
     return skin_depths
+
+
+def delta_sensitivity_weights(z_columns, freqs):
+    n_freq = len(freqs)
+    sd_by_freq = [skin_depths(z_columns, f) for f in freqs]   # once per frequency
+
+    weight_dict = {}
+    for pos, (rho, thickness) in z_columns.items():
+        tops = np.r_[0.0, np.cumsum(thickness)[:-1]]          # depth to top of each cell
+        weights = np.zeros(len(thickness), dtype=float)
+        for sd in sd_by_freq:
+            depth = sd[pos]
+            seen = tops < depth - 1e-9 * max(depth, 1.0)      # cell top within skin depth
+            weights += seen / (n_freq * seen.sum())
+        weight_dict[pos] = weights
+    return weight_dict
 
 
 # --- screenshot defaults -------------------------------------------------
@@ -260,6 +280,255 @@ def plot_skin_depth_mask(skin_depths, freq, vtk_file,
     return p, ug
 
 
+def _map_column_weights(xc, yc, ztop, earth, weight_dict):
+    """Put each column's top-to-bottom weight array back onto its earth cells."""
+    w = np.full(len(xc), np.nan)
+    e_idx = np.flatnonzero(earth)
+    xy = np.column_stack((xc[e_idx], yc[e_idx]))
+    uniq_xy, inv = np.unique(xy, axis=0, return_inverse=True)
+    inv = inv.ravel()
+
+    order = np.lexsort((-ztop[e_idx], inv))        # by column, then top to bottom
+    grp = inv[order]
+    starts = np.flatnonzero(np.r_[True, grp[1:] != grp[:-1]])
+    ends = np.r_[starts[1:], len(order)]
+
+    n_mismatch = 0
+    for s, e in zip(starts, ends):
+        g = grp[s]
+        wcol = weight_dict.get((float(uniq_xy[g, 0]), float(uniq_xy[g, 1])))
+        if wcol is not None and len(wcol) == e - s:
+            w[e_idx[order[s:e]]] = wcol
+        else:
+            n_mismatch += 1
+    if n_mismatch:
+        print(f"warning: {n_mismatch} columns had no matching weights")
+    return w
+
+
+def _add_weight_actors(p, core_view, core_w, title, scalars, clim, bar_title):
+    p.add_text(title, position="lower_left", font_size=11)
+    p.add_mesh(core_view.outline(), color="black")
+    if core_w.n_cells:
+        p.add_mesh(core_w, scalars=scalars, cmap="magma", clim=clim,
+                   show_edges=False,
+                   scalar_bar_args=dict(TOP_BAR, title=bar_title, fmt="%.2f"))
+    p.show_grid(xtitle="X (m)", ytitle="Y (m)", ztitle="Z (m)")
+
+
+def plot_sensitivity_weights(weight_dict, freqs, vtk_file,
+                             array_name="resistivity_ohm_m",
+                             core_size=4000.0, log_scale=True,
+                             weight_threshold=None, clim=None,
+                             save_path=None, show=True,
+                             slices_pdf=None, slice_every=1, 
+                             slices_per_page=(3, 3), xz_every=1, 
+                             xz_per_page=(3, 1), xz_vex=1.0,):
+    """
+    Plot per-cell skin-depth sensitivity weights over the central core area.
+
+    weight_threshold : float, optional
+        Only show cells with weight >= this (linear weight, not log).
+    clim : (min, max), optional
+        Colour limits in the plotted units (log10 weight if log_scale).
+        Default: range over all weighted core cells, independent of threshold.
+    """
+    mesh = pv.read(vtk_file)
+    ug = mesh.cast_to_unstructured_grid()
+    rho = np.asarray(ug.cell_data[array_name], dtype=float).ravel()
+
+    # --- per-cell geometry ------------------------------------------------
+    pts = np.asarray(ug.points)
+    conn = np.asarray(ug.cell_connectivity)
+    offsets = ug.cell_offsets if hasattr(ug, "cell_offsets") else ug.offset
+    offs = np.asarray(offsets)[:-1]
+    cell_z = pts[conn, 2]
+    ztop = np.maximum.reduceat(cell_z, offs)
+    zbot = np.minimum.reduceat(cell_z, offs)
+
+    centres = np.asarray(ug.cell_centers().points)
+    xc = np.round(centres[:, 0], 6)
+    yc = np.round(centres[:, 1], 6)
+    earth = np.isfinite(rho)
+
+    # --- weights onto cells -------------------------------------------------
+    w = _map_column_weights(xc, yc, ztop, earth, weight_dict)
+    ug.cell_data["weight"] = w
+    ug.cell_data["log10_weight"] = np.log10(np.where(w > 0, w, np.nan))
+    scalars = "log10_weight" if log_scale else "weight"
+    bar_title = "log10 weight" if log_scale else "weight"
+    vals = np.asarray(ug.cell_data[scalars])
+
+    # --- core area ----------------------------------------------------------
+    xmin, xmax, ymin, ymax, _, _ = mesh.bounds
+    cx, cy = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax)
+    h = 0.5 * core_size
+    in_core = (np.abs(xc - cx) <= h) & (np.abs(yc - cy) <= h)
+    weighted = in_core & earth & (w > 0)
+
+    # z floor = bottom of deepest weighted cell (before threshold)
+    z_floor = zbot[weighted].min() if weighted.any() else zbot[in_core & earth].min()
+    core_view = ug.extract_cells(np.flatnonzero(in_core & earth & (ztop > z_floor)))
+
+    # fixed colour limits, independent of threshold
+    if clim is None:
+        clim = (np.nanmin(vals[weighted]), np.nanmax(vals[weighted]))
+
+    show_mask = weighted.copy()
+    thr_label = ""
+    if weight_threshold is not None:
+        show_mask &= w >= weight_threshold
+        thr_label = f"\nweight ≥ {weight_threshold:g}"
+    core_w = ug.extract_cells(np.flatnonzero(show_mask))
+
+    fmin, fmax = min(freqs), max(freqs)
+    title = (f"Sensitivity weights  ({len(freqs)} freqs, "
+             f"{fmin:g}–{fmax:g} Hz){thr_label}")
+
+    if save_path is not None:
+        ug.extract_cells(np.flatnonzero(in_core)).save(save_path)
+
+    # --- xy slices to PDF ---------------------------------------------------
+    if slices_pdf is not None:
+        _weight_slices_pdf(mesh, w, earth, slices_pdf, core_size, z_floor, clim,
+                           log_scale=log_scale, weight_threshold=weight_threshold,
+                           slice_every=slice_every, per_page=slices_per_page,
+                           xz_every=xz_every, xz_per_page=xz_per_page, xz_vex=xz_vex,
+                           title=title.replace("\n", "  "))
+
+    # --- interactive plot ---------------------------------------------------
+    p = pv.Plotter(shape=(1, 2), window_size=(1600, 750))
+
+    p.subplot(0, 0)
+    _add_weight_actors(p, core_view, core_w, title, scalars, clim, bar_title)
+    p.view_isometric()
+
+    # right: x–z section through the core centre
+    p.subplot(0, 1)
+    core_ys = np.unique(yc[in_core])
+    y0 = core_ys[np.argmin(np.abs(core_ys - cy))]
+    sec = ug.extract_cells(np.flatnonzero(show_mask & (yc == y0)))
+    p.add_text(f"X–Z section at y = {y0:.0f} m", position="lower_left", font_size=11)
+    if sec.n_cells:
+        p.add_mesh(sec, scalars=scalars, cmap="magma", clim=clim,
+                   show_edges=True, edge_color="grey", line_width=0.3,
+                   show_scalar_bar=False)
+    p.show_grid(xtitle="X (m)", ztitle="Z (m)")
+    p.view_xz()
+
+    if show:
+        p.show()
+    return p, ug
+
+
+def _panel_pages(pdf, panels, per_page, norm, cmap, earth_cmap, bar_label,
+                 title, xlabel, ylabel, aspect="equal"):
+    """Draw a list of 2D panels onto as many PDF pages as needed."""
+    nr, nc = per_page
+    n_per = nr * nc
+    n_pages = -(-len(panels) // n_per)
+    for p0 in range(0, len(panels), n_per):
+        page_panels = panels[p0:p0 + n_per]
+        fig, axes = plt.subplots(nr, nc, figsize=(8.5, 11), squeeze=False,
+                                 sharex=True, sharey=True,
+                                 constrained_layout=True)
+        for ax, (he, ve, E2, V2, ptitle) in zip(axes.flat, page_panels):
+            ax.set_facecolor("lightgrey")                                   # air
+            ax.pcolormesh(he, ve, np.ma.masked_invalid(np.where(E2, 1.0, np.nan)),
+                          cmap=earth_cmap, vmin=0, vmax=2)                  # unseen earth
+            ax.pcolormesh(he, ve, np.ma.masked_invalid(V2), cmap=cmap, norm=norm)
+            ax.set_aspect(aspect)
+            ax.set_title(ptitle, fontsize=8)
+            ax.tick_params(labelsize=6)
+        for ax in axes.flat[len(page_panels):]:
+            ax.set_visible(False)
+        for ax in axes[-1, :]:
+            ax.set_xlabel(xlabel, fontsize=7)
+        for ax in axes[:, 0]:
+            ax.set_ylabel(ylabel, fontsize=7)
+
+        fig.colorbar(ScalarMappable(norm=norm, cmap=cmap), ax=axes,
+                     location="top", shrink=0.6, label=bar_label)
+        fig.suptitle(f"{title}\npage {p0 // n_per + 1}/{n_pages}", fontsize=10)
+        pdf.savefig(fig)
+        plt.close(fig)
+
+
+def _weight_slices_pdf(mesh, w, earth, pdf_path, core_size, z_floor, clim,
+                       log_scale=True, weight_threshold=None,
+                       slice_every=1, per_page=(3, 3),
+                       xz_every=1, xz_per_page=(5, 1), xz_vex=1.0,
+                       title=""):
+    """Write xy slices and xz sections of the weights to one multi-page PDF."""
+    if not isinstance(mesh, pv.RectilinearGrid):
+        raise TypeError("slices need a RectilinearGrid (.vtr) mesh")
+
+    xe, ye, ze = (np.asarray(a, dtype=float) for a in (mesh.x, mesh.y, mesh.z))
+    nx, ny, nz = len(xe) - 1, len(ye) - 1, len(ze) - 1
+    W = np.asarray(w).reshape(nz, ny, nx)          # VTK order: x fastest, then y, then z
+    E = np.asarray(earth).reshape(nz, ny, nx)
+
+    # --- crop to core area -------------------------------------------------
+    xcc, ycc = 0.5 * (xe[:-1] + xe[1:]), 0.5 * (ye[:-1] + ye[1:])
+    cx, cy, h = 0.5 * (xe[0] + xe[-1]), 0.5 * (ye[0] + ye[-1]), 0.5 * core_size
+    ix = np.flatnonzero(np.abs(np.round(xcc, 6) - cx) <= h)
+    iy = np.flatnonzero(np.abs(np.round(ycc, 6) - cy) <= h)
+    xs, ys = xe[ix[0]:ix[-1] + 2], ye[iy[0]:iy[-1] + 2]
+    ycc_core = ycc[iy[0]:iy[-1] + 1]
+    W = W[:, iy[0]:iy[-1] + 1, ix[0]:ix[-1] + 1]
+    E = E[:, iy[0]:iy[-1] + 1, ix[0]:ix[-1] + 1]
+
+    # --- values to plot ----------------------------------------------------
+    show = W > 0
+    if weight_threshold is not None:
+        show &= W >= weight_threshold
+    V = np.where(show, np.log10(np.where(W > 0, W, 1.0)) if log_scale else W, np.nan)
+
+    # --- depth range: top earth layer in core down to z_floor -------------
+    zt, zb = ze[1:], ze[:-1]
+    tol = 1e-6 * (abs(z_floor) + 1.0)
+    k_lo = int(np.flatnonzero(zb >= z_floor - tol)[0])
+    k_hi = int(np.flatnonzero(E.any(axis=(1, 2)))[-1])
+
+    # --- shared styling ----------------------------------------------------
+    cmap = plt.get_cmap("magma").copy()
+    cmap.set_bad(alpha=0)
+    earth_cmap = ListedColormap(["white"])
+    earth_cmap.set_bad(alpha=0)
+    norm = Normalize(*clim)
+    bar_label = "log10 weight" if log_scale else "weight"
+
+    # --- xy slices (top first) ---------------------------------------------
+    ks = [k for k in range(k_hi, k_lo - 1, -1) if (W[k] > 0).any()][::slice_every]
+    xy_panels = [(xs, ys, E[k], V[k], f"layer {k}:  z = {zt[k]:.0f} to {zb[k]:.0f} m")
+                 for k in ks]
+
+    # --- xz sections (south to north) --------------------------------------
+    zs = ze[k_lo:k_hi + 2]
+    js = [j for j in range(W.shape[1]) if (W[k_lo:k_hi + 1, j, :] > 0).any()][::xz_every]
+    xz_panels = [(xs, zs, E[k_lo:k_hi + 1, j, :], V[k_lo:k_hi + 1, j, :],
+                  f"y = {ycc_core[j]:.0f} m") for j in js]
+
+    if not xy_panels and not xz_panels:
+        print("no weighted cells in core area; PDF not written")
+        return None
+
+    with PdfPages(pdf_path) as pdf:
+        if xy_panels:
+            _panel_pages(pdf, xy_panels, per_page, norm, cmap, earth_cmap, bar_label,
+                         f"{title} — xy slices", "X (m)", "Y (m)")
+        if xz_panels:
+            vex_txt = f"  (VE {xz_vex:g}×)" if xz_vex != 1 else ""
+            _panel_pages(pdf, xz_panels, xz_per_page, norm, cmap, earth_cmap, bar_label,
+                         f"{title} — xz sections{vex_txt}", "X (m)", "Z (m)",
+                         aspect=xz_vex)
+
+    print(f"wrote {len(xy_panels)} xy slices and {len(xz_panels)} xz sections to {pdf_path}")
+    return pdf_path
+
+
+
+
 data_file = Path(r"3D_study\data") / "137_real_mdl.vtr"
 freqs = [8.0566, 23.439, 52.748, 99.634, 234.4, 433.64, 984.4099999999999]
 
@@ -271,3 +540,9 @@ for f in freqs:
     plot_skin_depth_mask(sd, f, data_file, 
                         screenshot=fig_out_root / Path(f"SDmasked_threshold_{f:.2f}Hz.png"), 
                         sigma_threshold=0.1, show=False)
+
+
+weights = delta_sensitivity_weights(z_cols, freqs)
+plot_sensitivity_weights(weights, freqs, data_file,
+                         slices_pdf=fig_out_root / Path("sensitivity_weights.pdf"),
+                         slice_every=2, xz_every=4, xz_vex=2.0, show=False)
