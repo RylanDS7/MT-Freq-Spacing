@@ -527,6 +527,201 @@ def _weight_slices_pdf(mesh, w, earth, pdf_path, core_size, z_floor, clim,
     return pdf_path
 
 
+def plot_weight_opacity(weight_dict, freqs, vtk_file,
+                        array_name="resistivity_ohm_m",
+                        core_size=4000.0,
+                        color_by="log10_rho",
+                        cmap="turbo_r", clim=None,
+                        opacity_log=True,
+                        opacity_range=(0.01, 0.5),
+                        opacity_gamma=1.0,
+                        min_weight=None,
+                        rho_range=(None, None),
+                        save_path=None, show=True,
+                        screenshot=None, shot_window_size=(1600, 1200),
+                        shot_theta=SHOT_THETA, shot_phi=SHOT_PHI,
+                        shot_zoom=SHOT_ZOOM, shot_parallel=SHOT_PARALLEL,
+                        shot_shift_up=SHOT_SHIFT_UP,
+                        depth_peeling=False):
+    """
+    Show the model over the central core area with each cell's opacity set
+    by its skin-depth sensitivity weight (high weight = opaque).
+
+    color_by : "log10_rho" or "log10_weight"
+        Array used for colour. Opacity always comes from the weight.
+    clim : (min, max), optional
+        Colour limits for color_by. Default: range over core earth cells.
+    opacity_log : bool
+        Map log10(weight) to opacity (True) or linear weight (False).
+    opacity_range : (min, max)
+        Opacity given to the lowest and highest weighted cells.
+        Overlapping translucent cells add up, so keep the max below 1 on
+        dense meshes or the inside disappears behind the outer cells.
+    opacity_gamma : float
+        Applied to the normalised weight before scaling. >1 makes
+        low-weight cells fade faster, <1 keeps them more visible.
+    depth_peeling : bool
+        Exact sorting of translucent faces. Looks better but is slower, and
+        some (e.g. headless/software) OpenGL drivers render a blank image.
+    rho_range : (min, max) in Ω·m
+        Only show cells with min <= ρ <= max. Either end can be None (no
+        limit on that side). Used for the screenshot, and as the starting
+        positions of the two sliders on the left when show=True.
+    min_weight : float, optional
+        Drop cells with weight below this (linear) to cut render cost.
+    """
+    mesh = pv.read(vtk_file)
+    ug = mesh.cast_to_unstructured_grid()
+    rho = np.asarray(ug.cell_data[array_name], dtype=float).ravel()
+
+    # --- per-cell geometry ------------------------------------------------
+    pts = np.asarray(ug.points)
+    conn = np.asarray(ug.cell_connectivity)
+    offsets = ug.cell_offsets if hasattr(ug, "cell_offsets") else ug.offset
+    offs = np.asarray(offsets)[:-1]
+    cell_z = pts[conn, 2]
+    ztop = np.maximum.reduceat(cell_z, offs)
+    zbot = np.minimum.reduceat(cell_z, offs)
+
+    centres = np.asarray(ug.cell_centers().points)
+    xc = np.round(centres[:, 0], 6)
+    yc = np.round(centres[:, 1], 6)
+    earth = np.isfinite(rho)
+
+    # --- weights onto cells -------------------------------------------------
+    w = _map_column_weights(xc, yc, ztop, earth, weight_dict)
+    ug.cell_data["weight"] = w
+    ug.cell_data["log10_weight"] = np.log10(np.where(w > 0, w, np.nan))
+    ug.cell_data["log10_rho"] = np.log10(np.where(earth, rho, np.nan))
+
+    # --- core area ----------------------------------------------------------
+    xmin, xmax, ymin, ymax, _, _ = mesh.bounds
+    cx, cy = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax)
+    h = 0.5 * core_size
+    in_core = (np.abs(xc - cx) <= h) & (np.abs(yc - cy) <= h)
+    weighted = in_core & earth & (w > 0)
+    if not weighted.any():
+        print("no weighted cells in core area; nothing to plot")
+        return None, ug
+
+    # --- weight -> opacity ----------------------------------------------------
+    wv = np.log10(np.where(w > 0, w, np.nan)) if opacity_log else w.copy()
+    lo, hi = np.nanmin(wv[weighted]), np.nanmax(wv[weighted])
+    t = (wv - lo) / (hi - lo) if hi > lo else np.ones_like(wv)
+    t = np.clip(np.nan_to_num(t, nan=0.0), 0.0, 1.0) ** opacity_gamma
+    a0, a1 = opacity_range
+    alpha = np.where(weighted, a0 + (a1 - a0) * t, 0.0)
+    ug.cell_data["opacity"] = alpha
+
+    # fixed colour limits, independent of min_weight
+    if clim is None:
+        vals = np.asarray(ug.cell_data[color_by])
+        base = in_core & earth if color_by == "log10_rho" else weighted
+        clim = (np.nanmin(vals[base]), np.nanmax(vals[base]))
+
+    show_mask = weighted.copy()
+    thr_label = ""
+    if min_weight is not None:
+        show_mask &= w >= min_weight
+        thr_label = f"\nweight ≥ {min_weight:g}"
+
+    # z floor = bottom of deepest weighted cell
+    z_floor = zbot[weighted].min()
+    core_view = ug.extract_cells(np.flatnonzero(in_core & earth & (ztop > z_floor)))
+
+    # A plain extract_cells() is drawn as its outer skin only, so interior
+    # cells would never show through. Giving every cell its own points
+    # (shrink with factor 1) makes all faces of all cells renderable.
+    cells = ug.extract_cells(np.flatnonzero(show_mask))
+    shell = cells.shrink(1.0).extract_surface(algorithm="dataset_surface")
+
+    if save_path is not None:
+        ug.extract_cells(np.flatnonzero(in_core)).save(save_path)
+
+    fmin, fmax = min(freqs), max(freqs)
+    base_title = (f"Opacity = sensitivity weight  ({len(freqs)} freqs, "
+                  f"{fmin:g}–{fmax:g} Hz){thr_label}")
+    bar_title = "log10 ρ (Ω·m)" if color_by == "log10_rho" else "log10 weight"
+
+    # --- resistivity range ---------------------------------------------------
+    # each face of the shell carries its cell's log10_rho, so filtering
+    # is just a face mask on the already-built shell
+    shell_logrho = np.asarray(shell.cell_data["log10_rho"])
+    lr = np.asarray(ug.cell_data["log10_rho"])[show_mask]
+    lr_min, lr_max = float(np.nanmin(lr)), float(np.nanmax(lr))
+
+    r_lo, r_hi = rho_range
+    state = {   # current limits in log10 ρ, clipped to the data range
+        "lo": lr_min if r_lo is None else float(np.clip(np.log10(r_lo), lr_min, lr_max)),
+        "hi": lr_max if r_hi is None else float(np.clip(np.log10(r_hi), lr_min, lr_max)),
+    }
+
+    def _draw_cells(p):
+        """(Re)draw the translucent cells for the current log10 ρ range."""
+        lo, hi = sorted((state["lo"], state["hi"]))    # sliders may cross
+        keep = (shell_logrho >= lo) & (shell_logrho <= hi)
+        rng_label = f"\n{10 ** lo:.3g} ≤ ρ ≤ {10 ** hi:.3g} Ω·m"
+        p.add_text(base_title + rng_label, position="lower_right",
+                   font_size=11, name="title")
+        if keep.any():
+            sub = shell.extract_cells(np.flatnonzero(keep))
+            p.add_mesh(sub, scalars=color_by, opacity="opacity", cmap=cmap,
+                       clim=clim, show_edges=False, name="cells",
+                       show_scalar_bar=False, render=False)
+        else:
+            p.remove_actor("cells", render=False)
+
+    def _add_static(p):
+        if depth_peeling:
+            p.enable_depth_peeling(number_of_peels=50, occlusion_ratio=0.0)
+        p.add_mesh(core_view.outline(), color="black")
+        # scalar bar from a hidden actor so it stays put while filtering
+        p.add_mesh(shell.extract_cells([0]), scalars=color_by, cmap=cmap,
+                   clim=clim, opacity=0.0,
+                   scalar_bar_args=dict(TOP_BAR, title=bar_title))
+        p.show_grid(xtitle="X (m)", ytitle="Y (m)", ztitle="Z (m)")
+
+    # --- screenshot (uses the fixed rho_range) -------------------------------
+    if screenshot is not None:
+        ps = pv.Plotter(off_screen=True, window_size=shot_window_size)
+        _add_static(ps)
+        _draw_cells(ps)
+        _set_shot_camera(ps, core_view.bounds, shot_theta, shot_phi,
+                         shot_zoom, shot_parallel, shot_shift_up)
+        ps.screenshot(str(screenshot))
+        ps.close()
+
+    # --- interactive plot ---------------------------------------------------
+    p = pv.Plotter(window_size=(1200, 900), off_screen=not show)
+    _add_static(p)
+    _draw_cells(p)
+    p.view_isometric()
+
+    if show:
+        p.camera.zoom(0.85)     # leave room on the left for the sliders
+
+        def _make_callback(key):
+            def _cb(value):
+                state[key] = value
+                _draw_cells(p)
+            return _cb
+
+        p.add_text("log10 ρ (Ω·m)", position=(0.015, 0.88),
+                   viewport=True, font_size=10)
+        for key, x, label in (("lo", 0.07, "min"), ("hi", 0.15, "max")):
+            p.add_text(label, position=(x - 0.012, 0.83), viewport=True,
+                       font_size=10)
+            p.add_slider_widget(
+                _make_callback(key),
+                rng=(lr_min, lr_max), value=state[key],
+                title="",
+                pointa=(x, 0.15), pointb=(x, 0.80),     # vertical, left edge
+                style="modern", fmt="%.2f",
+                slider_width=0.025, tube_width=0.006,
+                interaction_event="end",    # redraw on release, not while dragging
+            )
+        p.show()
+    return p, ug
 
 
 data_file = Path(r"3D_study\data") / "137_real_mdl.vtr"
@@ -535,14 +730,19 @@ freqs = [8.0566, 23.439, 52.748, 99.634, 234.4, 433.64, 984.4099999999999]
 fig_out_root = Path("3D_study/figs")
 
 z_cols = get_columns(data_file, "resistivity_ohm_m")
-for f in freqs:
-    sd = skin_depths(z_cols, f)
-    plot_skin_depth_mask(sd, f, data_file, 
-                        screenshot=fig_out_root / Path(f"SDmasked_threshold_{f:.2f}Hz.png"), 
-                        sigma_threshold=0.1, show=False)
+# for f in freqs:
+#     sd = skin_depths(z_cols, f)
+#     plot_skin_depth_mask(sd, f, data_file, 
+#                         screenshot=fig_out_root / Path(f"SDmasked_threshold_{f:.2f}Hz.png"), 
+#                         sigma_threshold=0.1, show=False)
 
 
 weights = delta_sensitivity_weights(z_cols, freqs)
-plot_sensitivity_weights(weights, freqs, data_file,
-                         slices_pdf=fig_out_root / Path("sensitivity_weights.pdf"),
-                         slice_every=2, xz_every=4, xz_vex=2.0, show=False)
+# plot_sensitivity_weights(weights, freqs, data_file,
+#                          slices_pdf=fig_out_root / Path("sensitivity_weights.pdf"),
+#                          slice_every=2, xz_every=4, xz_vex=2.0, show=False)
+
+
+plot_weight_opacity(weights, freqs, data_file,
+                    screenshot=fig_out_root / "weight_opacity.png",
+                    opacity_range=(0.01, 0.5), opacity_log=False, show=True)
